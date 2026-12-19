@@ -1,0 +1,12 @@
+# one NSE symbol per line (no .NS)
+RELIANCE
+TCS
+INFY
+HDFCBANK
+ITC
+SBIN
+WIPRO
+LT
+MARUTI
+SUNPHARMA
+ 

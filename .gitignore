@@ -1,0 +1,33 @@
+# Rename this file to .gitignore (in PowerShell:  ren gitignore.txt .gitignore)
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# downloaded / generated data (rebuild with update_market_data.py and forecast)
+data/
+summary.csv
+results.csv
+backtest.csv
+rule_comparison.csv
+universe_info.csv
+failed_symbols.txt
+market_update.log
+EQUITY_L.csv
+ind_nifty500list.csv
+*.tmp
+*.zip
+
+# compiled programs
+*.exe
+forecast
+test_indicators
+# Editor settings
+.vscode/
+.idea/
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
