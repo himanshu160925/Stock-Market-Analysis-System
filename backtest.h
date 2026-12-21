@@ -1,7 +1,9 @@
 #pragma once
-// Simple long-only backtest of the RSI + MACD signal strategy.
+// Long-only backtest of the signal strategy, with realistic order timing.
 // Rules: BUY -> go all-in (if in cash), SELL -> exit to cash, HOLD -> do nothing.
-// The signal on day i uses only prices up to day i, and trades happen at day i's close.
+// The signal is computed after day i's close from prices up to day i only. The order is then
+// filled at the NEXT trading day's open (i + 1), because a signal that needs the close cannot
+// be traded at that same close. Costs: a fee on every trade plus slippage against you.
 #include <algorithm>
 #include <fstream>
 #include <iomanip>
@@ -17,48 +19,56 @@ struct Result {
     double startCash = 0, finalValue = 0;
     double returnPct = 0, buyHoldPct = 0;
     double maxDrawdownPct = 0;
+    double feeRate = 0, slipRate = 0;
     int trades = 0, wins = 0;
 };
 
-inline Result run(const std::vector<double>& prices, int start,
-                  double startCash = 10000.0, double feeRate = 0.001,
+// prices = daily closes, opens = daily opens (same length). The window starts at index `start`.
+inline Result run(const std::vector<double>& prices, const std::vector<double>& opens, int start,
+                  double startCash = 10000.0, double feeRate = 0.001, double slipRate = 0.0,
                   const std::string& csvPath = "backtest.csv") {
     Result r;
     r.startCash = startCash;
-    double cash = startCash, shares = 0, entryValue = 0;
-    double peak = startCash, maxDD = 0;
+    r.feeRate = feeRate;
+    r.slipRate = slipRate;
     int n = prices.size();
 
+    const std::vector<double> rs = ind::rsiSeries(prices);       // indicators computed once, in one pass
+    const std::vector<ind::Macd> ms = ind::macdSeries(prices);
+    auto signalAfterClose = [&](int i) { return ind::label(ind::scoreAt(prices, i, rs[i], ms[i], nullptr)); };
+
+    double cash = startCash, shares = 0, entryValue = 0;
+    double peak = startCash, maxDD = 0;
     std::ofstream out;
     if (!csvPath.empty()) {
         out.open(csvPath);
         out << "index,price,strategy_equity,buyhold_equity\n";
     }
-    double bhShares = startCash * (1 - feeRate) / prices[start];
+    // buy and hold enters at the same moment the strategy could first trade: the open of day `start`
+    double bhShares = startCash * (1 - feeRate) / (opens[start] * (1 + slipRate));
 
+    // the order waiting to be filled at the next open (decided after the previous close)
+    std::string pending = start >= 1 ? signalAfterClose(start - 1) : "HOLD";
     for (int i = start; i < n; i++) {
-        std::vector<double> hist(prices.begin(), prices.begin() + i + 1);
-        double rsiVal = ind::rsi(hist);
-        ind::Macd m = ind::macd(hist);
-        std::string reason;
-        std::string sig = ind::label(ind::score(hist, rsiVal, m, reason));
-
-        if (sig == "BUY" && shares == 0) {
+        // 1) fill yesterday's order at today's open, paying the fee and the slippage
+        if (pending == "BUY" && shares == 0) {
             entryValue = cash;
-            shares = cash * (1 - feeRate) / prices[i];
+            shares = cash * (1 - feeRate) / (opens[i] * (1 + slipRate));
             cash = 0;
-        } else if (sig == "SELL" && shares > 0) {
-            cash = shares * prices[i] * (1 - feeRate);
+        } else if (pending == "SELL" && shares > 0) {
+            cash = shares * opens[i] * (1 - slipRate) * (1 - feeRate);
             shares = 0;
             r.trades++;
             if (cash > entryValue) r.wins++;
         }
-
+        // 2) value the portfolio at today's close
         double equity = cash + shares * prices[i];
         peak = std::max(peak, equity);
         maxDD = std::max(maxDD, (peak - equity) / peak);
         if (out.is_open())
             out << i << "," << prices[i] << "," << equity << "," << bhShares * prices[i] << "\n";
+        // 3) after today's close, decide tomorrow's order (nothing to do on the last day)
+        pending = i + 1 < n ? signalAfterClose(i) : "HOLD";
     }
 
     r.finalValue = cash + shares * prices[n - 1];
@@ -70,7 +80,8 @@ inline Result run(const std::vector<double>& prices, int start,
 
 inline void print(const Result& r) {
     std::cout << std::fixed << std::setprecision(2);
-    std::cout << "\nBacktest (start cash " << r.startCash << ", 0.1% fee per trade):\n";
+    std::cout << "\nBacktest (start cash " << r.startCash << ", fee " << 100 * r.feeRate << "% + slippage "
+              << 100 * r.slipRate << "% per trade, orders fill at the next day's open):\n";
     std::cout << "  Strategy final value : " << r.finalValue << "  (" << r.returnPct << "%)\n";
     std::cout << "  Buy & hold return    : " << r.buyHoldPct << "%\n";
     std::cout << "  Completed trades     : " << r.trades;

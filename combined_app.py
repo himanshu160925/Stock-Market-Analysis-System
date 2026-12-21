@@ -15,6 +15,7 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 from news_sentiment import calculate_sentiment_summary, fetch_news
+from dashboard_stats import bh_q, outlook, with_q_values
 
 APP_DIR = Path(__file__).resolve().parent
 DATA_DIR = APP_DIR / "data"
@@ -45,29 +46,6 @@ def pill(text, kind):
 
 def sig_kind(sig):
     return {"BUY": "buy", "SELL": "sell"}.get(sig, "hold")
-
-
-def outlook(sig, exp_chg, vol, skill, z, acc, upbase, sens, allow_unproven):
-    """Combine the technical signal with the model forecast.
-    A forecast only counts as an Up/Down call if the expected move is at least `sens` typical daily moves,
-    and (unless allow_unproven) only if the model beat the naive baseline AND called direction better than chance."""
-    move = exp_chg / vol if vol and vol > 0 else 0.0
-    call = "Up" if move >= sens else "Down" if move <= -sens else "Flat"
-    tested = skill > 0 and z > 1.96 and acc > upbase
-    f = call if (call != "Flat" and (tested or allow_unproven)) else "Flat"
-    if sig == "BUY":
-        label = "Conflict" if f == "Down" else "Bullish"
-    elif sig == "SELL":
-        label = "Conflict" if f == "Up" else "Bearish"
-    else:
-        label = {"Up": "Leaning bullish", "Down": "Leaning bearish", "Flat": "Neutral"}[f]
-    note = ("signal and forecast agree" if (sig, f) in (("BUY", "Up"), ("SELL", "Down")) else
-            "signal and forecast disagree" if label == "Conflict" else
-            "forecast only" if sig == "HOLD" and f != "Flat" else
-            "technical signal only" if f == "Flat" and sig != "HOLD" else "no clear lean")
-    kind = {"Bullish": "buy", "Leaning bullish": "buy", "Bearish": "sell", "Leaning bearish": "sell",
-            "Conflict": "hold"}.get(label, "neutral")
-    return label, kind, call, tested, move, note
 
 
 def style(fig, height):
@@ -132,6 +110,21 @@ def load_prices(path, mtime):
     return out
 
 
+@st.cache_data(show_spinner=False)
+def load_summary(path, mtime):
+    # Corrections must be computed before any dashboard filters are applied.
+    return with_q_values(pd.read_csv(path))
+
+
+def stock_test_results(stock, csv_path):
+    summary = APP_DIR / "summary.csv"
+    if not summary.exists() or summary.stat().st_mtime < max(csv_path.stat().st_mtime, EXE.stat().st_mtime):
+        return {}
+    table = load_summary(str(summary), summary.stat().st_mtime)
+    rows = table[table["stock"] == stock]
+    return rows.iloc[0].to_dict() if not rows.empty else {}
+
+
 @st.cache_data(show_spinner="Running the C++ engine...")
 def run_engine(csv_path, mtime, exe_mtime, horizon):
     with tempfile.TemporaryDirectory() as tmp:
@@ -153,7 +146,7 @@ def get_news(stock):
 
 # ---------------- setup: data, names, sidebar ----------------
 if EXE is None:
-    st.error("C++ engine not found. In this folder run:  g++ -O2 -std=c++17 main.cpp -o forecast")
+    st.error("C++ engine not found. In this folder run:  g++ -O2 -std=c++17 -pthread main.cpp -o forecast")
     st.stop()
 stocks = sorted(p.stem for p in DATA_DIR.glob("*.csv"))
 if not stocks:
@@ -262,10 +255,12 @@ def stock_page(stock, horizon):
     day = close.iloc[-1] / close.iloc[-2] - 1 if len(close) > 1 else 0
     chg = fc["predicted"].iloc[0] / close.iloc[-1] - 1
     rsi_now = float(rsi.iloc[-1])
-    act = next((d for d in dirs if d[0] == fmodel[0]), None)
+    act = next((d for d in dirs if d[0] == "Selected"), None)
     vol = float(close.pct_change().tail(60).std() * 100)
+    tests = stock_test_results(stock, csv)
     ol = outlook(sig[0], chg * 100, vol, skill, float(act[2]) if act else 0.0,
-                 float(act[1]) if act else 0.0, upbase, sens, allow_unproven)
+                 float(act[1]) if act else 0.0, upbase, sens, allow_unproven,
+                 error_q=tests.get("dm_q"), direction_q=tests.get("dir_q"))
     with st.container(border=True):
         c = st.columns(5)
         c[0].metric("Last price", f"{close.iloc[-1]:,.2f}", f"{day * 100:+.2f}% today")
@@ -273,7 +268,7 @@ def stock_page(stock, horizon):
         c[2].metric("RSI (14)", f"{rsi_now:.0f}",
                     "overbought" if rsi_now > 70 else "oversold" if rsi_now < 30 else "neutral", delta_color="off")
         c[3].metric("Next-day forecast", f"{fc['predicted'].iloc[0]:,.2f}", f"{chg * 100:+.2f}% vs today")
-        c[4].metric("Backtest vs buy & hold", f"{strat:+.1f}%", f"{strat - bh:+.1f} pts", help="Last 20% of the data, 0.1% fee per trade")
+        c[4].metric("Backtest vs buy & hold", f"{strat:+.1f}%", f"{strat - bh:+.1f} pts", help="Last 20% of the data, orders fill at the next day's open, 0.1% fee per trade")
 
     left, right = st.columns([2.4, 1], gap="large")
 
@@ -305,8 +300,14 @@ def stock_page(stock, horizon):
             if info is not None:
                 stats["Avg daily turnover"] = f"₹{info['avg_turnover_cr']:,.1f} crore"
             stats["Forecast model"] = fmodel[0]
-            stats["Skill vs naive"] = f"{skill:+.2f}%"
-            act = next((d for d in dirs if d[0] == fmodel[0]), None)
+            stats["Skill vs naive (out of sample)"] = f"{skill:+.2f}%"
+            dm = grab(r"Forecast error lower than naive: z=([+\-\d.]+), p=([\d.]+)", out)
+            dp = grab(r"Direction better than the best constant guess: p=([\d.]+)", out)
+            if dm:
+                stats["Forecast vs naive, p-value"] = dm[1]
+            if dp:
+                stats["Direction vs best guess, p-value"] = dp[0]
+            act = next((d for d in dirs if d[0] == "Selected"), None)
             if act:
                 stats["Up/down accuracy"] = f"{float(act[1]):.1f}% (z {act[2]})"
             st.table(pd.DataFrame({"": stats}))
@@ -361,20 +362,22 @@ def stock_page(stock, horizon):
             st.markdown("#### Forecast")
             test_x = [x.iloc[i] for i in test["index"]]
             fc_x = list(pd.bdate_range(x.iloc[-1] + pd.Timedelta(days=1), periods=len(fc))) if has_dates else list(fc["index"])
-            sd = float(np.sqrt(((test["actual"] - test["predicted"]) ** 2).mean()))
+            sd = float(np.sqrt(((test["actual"] - test["predicted"]) ** 2).mean())) if len(test) else float(close.iloc[-1] * vol / 100)
             f = go.Figure()
             f.add_trace(go.Scatter(x=x[max(0, len(df) - 250):], y=close[max(0, len(df) - 250):], name="Actual price",
                                    line=dict(color="gray", width=1)))
-            f.add_trace(go.Scatter(x=test_x, y=test["predicted"], name=f"{fmodel[0]} on test period", line=dict(color=ACCENT)))
-            f.add_trace(go.Scatter(x=[test_x[-1]] + fc_x, y=[float(test["predicted"].iloc[-1])] + list(fc["predicted"]),
+            if len(test):
+                f.add_trace(go.Scatter(x=test_x, y=test["predicted"], name="Rolling selection (out of sample)", line=dict(color=ACCENT)))
+            f.add_trace(go.Scatter(x=([test_x[-1]] + fc_x) if len(test) else fc_x,
+                                   y=([float(test["predicted"].iloc[-1])] if len(test) else []) + list(fc["predicted"]),
                                    name="Forecast", line=dict(dash="dash", color=AMBER, width=2.5)))
             f.add_trace(go.Scatter(x=fc_x + fc_x[::-1], y=list(fc["predicted"] + sd) + list(fc["predicted"] - sd)[::-1],
                                    fill="toself", fillcolor="rgba(245,158,11,0.15)", line=dict(width=0),
                                    name="±1 std-dev range", hoverinfo="skip"))
             st.plotly_chart(style(f, 420), width="stretch")
             if skill <= 0:
-                st.warning(f"Honest read: **{fmodel[0]}** did not beat the simple guess “tomorrow = today” on this stock "
-                           f"(skill {skill:+.2f}%). Treat the forecast line as an illustration, not a prediction.")
+                st.warning(f"Honest read: out of sample, the model chosen by rolling validation did not beat the simple guess "
+                           f"“tomorrow = today” on this stock (skill {skill:+.2f}%). Treat the forecast line as an illustration, not a prediction.")
             else:
                 st.info(f"**{fmodel[0]}** had {skill:.2f}% lower error than “tomorrow = today” on the test period. "
                         "Small edges like this are often luck; see the reliability section below.")
@@ -393,7 +396,7 @@ def stock_page(stock, horizon):
             b.update_yaxes(title_text="Portfolio value (start 10,000)")
             st.plotly_chart(style(b, 340), width="stretch")
             st.caption(f"Strategy {strat:+.2f}% vs buy & hold {bh:+.2f}%, max drawdown {mdd}%. Rule: buy when the score "
-                       "reaches +2 or more, sell at −2 or less, 0.1% fee per trade, last 20% of the data.")
+                       "reaches +2 or more, sell at −2 or less. Orders fill at the next day's open with a 0.1% fee per trade, over the last 20% of the data.")
 
         with st.expander("How reliable are the predictions? (model comparison)"):
             rows_ = re.findall(r"^(\S+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s*$", out, re.M)
@@ -433,7 +436,7 @@ def screener_page(horizon):
     if not summary_path.exists():
         st.info("Click “Re-run analysis on all stocks” to create the table.")
         return
-    s = pd.read_csv(summary_path)
+    s = load_summary(str(summary_path), summary_path.stat().st_mtime)
     s["edge_vs_buyhold"] = s["strategy_return_pct"] - s["buyhold_return_pct"]
     if META is not None:
         s = s.merge(META, on="stock", how="left")
@@ -441,7 +444,8 @@ def screener_page(horizon):
         has_ol = {"daily_vol_pct", "skill_vs_naive_pct", "direction_z"} <= set(s.columns)
         if has_ol:
             res_ = [outlook(r.signal, r.expected_change_pct, r.daily_vol_pct, r.skill_vs_naive_pct, r.direction_z,
-                            r.direction_acc_pct, r.always_up_pct, sens, allow_unproven) for r in s.itertuples()]
+                            r.direction_acc_pct, r.always_up_pct, sens, allow_unproven,
+                            error_q=getattr(r, "dm_q", None), direction_q=getattr(r, "dir_q", None)) for r in s.itertuples()]
             s["outlook"] = [x[0] for x in res_]
             s["forecast_call"] = [x[2] for x in res_]
             s["forecast_tested"] = ["yes" if x[3] else "no" for x in res_]
@@ -471,9 +475,15 @@ def screener_page(horizon):
         m[1].metric("BUY / SELL", f"{(v.signal == 'BUY').sum()} / {(v.signal == 'SELL').sum()}")
         m[2].metric("Strategy beat buy & hold", f"{(v.edge_vs_buyhold > 0).sum()}")
         if "skill_vs_naive_pct" in v:
-            m[3].metric("Model beat naive", f"{(v.skill_vs_naive_pct > 0).sum()}")
-            sig_n = int(((v.direction_z > 1.96) & (v.direction_acc_pct > v.always_up_pct)).sum())
-            m[4].metric("Direction better than chance", f"{sig_n}", f"~{round(0.025 * len(v))} expected by luck", delta_color="off")
+            ok_ = v.dropna(subset=["dm_p", "dir_p"]) if {"dm_p", "dir_p"} <= set(v.columns) else pd.DataFrame({"dm_p": [], "dir_p": [], "dm_q": [], "dir_q": []})
+            qd, qr = ok_["dm_q"], ok_["dir_q"]
+            m[3].metric("Forecast beats naive (p<0.05)", f"{int((ok_['dm_p'] < 0.05).sum()) if len(ok_) else 0}",
+                        f"{int((qd < 0.05).sum()) if len(ok_) else 0} survive correction", delta_color="off")
+            m[4].metric("Direction beats best guess (p<0.05)", f"{int((ok_['dir_p'] < 0.05).sum()) if len(ok_) else 0}",
+                        f"{int((qr < 0.05).sum()) if len(ok_) else 0} survive correction", delta_color="off")
+        st.caption("Out-of-sample tests: the model is chosen on earlier days and judged on later ones. Testing thousands of "
+                   "stocks needs a false-discovery correction (Benjamini-Hochberg), shown as 'survive correction'. "
+                   "With only about 320 test days per stock, these tests can miss real but small effects.")
     if v.empty:
         st.info("No stocks match these filters.")
         return

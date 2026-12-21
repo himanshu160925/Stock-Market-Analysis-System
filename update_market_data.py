@@ -11,7 +11,11 @@ import time
 from pathlib import Path
 
 import pandas as pd
-import yfinance as yf
+
+try:
+    import yfinance as yf
+except ImportError:  # allows offline tests of parsing/merge logic without download extras
+    yf = None
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -127,6 +131,8 @@ def clean(df):
 
 def fetch(tickers, start=None):
     """Returns {ticker: DataFrame}, or None if Yahoo failed."""
+    if yf is None:
+        raise RuntimeError("yfinance is required for market-data downloads. Install it with: pip install yfinance")
     kw = dict(interval="1d", auto_adjust=True, progress=False, threads=True, group_by="ticker")
     if start:
         kw["start"] = start
@@ -207,8 +213,16 @@ def main():
     args = ap.parse_args()
 
     items = build_universe(args.bse, args.limit)
-    today = pd.Timestamp.today().normalize()
-    target = today if today.weekday() < 5 else today - pd.offsets.BDay(1)
+
+    # Use the latest expected completed weekday session.
+    # NSE normally closes at 3:30 PM; allow time for daily data to appear.
+    # This is a time-based approximation and does not account for exchange holidays.
+    now = pd.Timestamp.now()
+    today = now.normalize()
+    if now.weekday() < 5 and now.hour >= 18:
+        target = today
+    else:
+        target = today - pd.offsets.BDay(1)
 
     fresh, partial, existing_of, current = [], [], {}, 0
     for it in items:
@@ -223,6 +237,7 @@ def main():
             partial.append(it)
 
     log("=" * 50)
+    log(f"Target completed session: {target.date()}")
     log(f"{len(items)} stocks | {current} up to date | {len(partial)} to update | {len(fresh)} to download in full")
     partial.sort(key=lambda it: existing_of[it["file"]].index.max())
     jobs = [(fresh[i:i + CHUNK], None) for i in range(0, len(fresh), CHUNK)]

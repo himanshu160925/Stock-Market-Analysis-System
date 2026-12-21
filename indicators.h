@@ -33,6 +33,7 @@ inline double rsi(const Series& p, int period = 14) {
         gain = (gain * (period - 1) + (d > 0 ? d : 0)) / period;
         loss = (loss * (period - 1) + (d < 0 ? -d : 0)) / period;
     }
+    if (gain == 0 && loss == 0) return 50;  // completely flat prices: RSI is undefined, 50 = neutral
     if (loss == 0) return 100;
     double rs = gain / loss;
     return 100.0 - 100.0 / (1.0 + rs);
@@ -59,45 +60,97 @@ inline Macd macd(const Series& p, int fast = 12, int slow = 26, int sig = 9) {
     return r;
 }
 
-// Simple moving average of the last w prices (-1 if not enough data)
-inline double smaLast(const Series& p, int w) {
-    int n = p.size();
-    if (n < w) return -1;
+// RSI at every index in one pass (-1 where there is not enough data). Same arithmetic as rsi().
+inline Series rsiSeries(const Series& p, int period = 14) {
+    Series out(p.size(), -1.0);
+    if ((int)p.size() <= period) return out;
+    auto value = [](double gain, double loss) {
+        if (gain == 0 && loss == 0) return 50.0;  // completely flat prices: RSI is undefined, 50 = neutral
+        if (loss == 0) return 100.0;
+        return 100.0 - 100.0 / (1.0 + gain / loss);
+    };
+    double gain = 0, loss = 0;
+    for (int i = 1; i <= period; i++) {
+        double d = p[i] - p[i - 1];
+        if (d > 0) gain += d; else loss -= d;
+    }
+    gain /= period;
+    loss /= period;
+    out[period] = value(gain, loss);
+    for (size_t i = period + 1; i < p.size(); i++) {
+        double d = p[i] - p[i - 1];
+        gain = (gain * (period - 1) + (d > 0 ? d : 0)) / period;
+        loss = (loss * (period - 1) + (d < 0 ? -d : 0)) / period;
+        out[i] = value(gain, loss);
+    }
+    return out;
+}
+
+// MACD at every index in one pass (all zeros until slow + sig prices exist). Same as macd() on each prefix.
+inline std::vector<Macd> macdSeries(const Series& p, int fast = 12, int slow = 26, int sig = 9) {
+    std::vector<Macd> out(p.size());
+    if ((int)p.size() < slow + sig) return out;
+    Series f = emaSeries(p, fast), s = emaSeries(p, slow), line(p.size());
+    for (size_t i = 0; i < p.size(); i++) line[i] = f[i] - s[i];
+    Series sg = emaSeries(line, sig);
+    for (size_t i = slow + sig - 1; i < p.size(); i++) {
+        out[i].macd = line[i];
+        out[i].signal = sg[i];
+        out[i].hist = line[i] - sg[i];
+        out[i].prevHist = line[i - 1] - sg[i - 1];
+    }
+    return out;
+}
+
+// Simple moving average of the w prices ending at index i (-1 if not enough data)
+inline double smaAt(const Series& p, int i, int w) {
+    if (i + 1 < w) return -1;
     double s = 0;
-    for (int i = n - w; i < n; i++) s += p[i];
+    for (int k = i - w + 1; k <= i; k++) s += p[k];
     return s / w;
 }
+inline double smaLast(const Series& p, int w) { return smaAt(p, (int)p.size() - 1, w); }
 
 // Set to false (./forecast data 5 --classic) to use the original RSI + MACD rule without the trend term
 inline bool useTrend = true;
 
-// Signal score from -4 to +4, three independent ingredients:
+// Signal score from -4 to +4 using the prices up to and including index i:
 //   RSI    : oversold +1, overbought -1
 //   MACD   : crossover +-2, otherwise momentum +-1
 //   Trend  : price > SMA50 > SMA200 (uptrend) +1, price < SMA50 < SMA200 (downtrend) -1
 //            (uses SMA20/SMA50 if there are fewer than 200 days of data)
-inline int score(const Series& p, double rsiVal, const Macd& m, std::string& reason) {
+inline int scoreAt(const Series& p, int i, double rsiVal, const Macd& m, std::string* reason) {
     int s = 0;
-    reason.clear();
+    if (reason) reason->clear();
+    auto note = [&](const char* text) { if (reason) *reason += text; };  // no text is built when reason is null
     if (rsiVal >= 0) {
-        if (rsiVal < 30) { s++; reason += "RSI oversold; "; }
-        else if (rsiVal > 70) { s--; reason += "RSI overbought; "; }
-        else reason += "RSI neutral; ";
+        if (rsiVal < 30) { s++; note("RSI oversold; "); }
+        else if (rsiVal > 70) { s--; note("RSI overbought; "); }
+        else note("RSI neutral; ");
     }
-    if (m.prevHist <= 0 && m.hist > 0) { s += 2; reason += "MACD bullish crossover; "; }
-    else if (m.prevHist >= 0 && m.hist < 0) { s -= 2; reason += "MACD bearish crossover; "; }
-    else if (m.hist > 0) { s++; reason += "MACD positive momentum; "; }
-    else if (m.hist < 0) { s--; reason += "MACD negative momentum; "; }
+    if (m.prevHist <= 0 && m.hist > 0) { s += 2; note("MACD bullish crossover; "); }
+    else if (m.prevHist >= 0 && m.hist < 0) { s -= 2; note("MACD bearish crossover; "); }
+    else if (m.hist > 0) { s++; note("MACD positive momentum; "); }
+    else if (m.hist < 0) { s--; note("MACD negative momentum; "); }
 
-    double fast = useTrend ? smaLast(p, 50) : -1, slow = useTrend ? smaLast(p, 200) : -1;
-    std::string name = "SMA50/200";
-    if (useTrend && slow < 0) { fast = smaLast(p, 20); slow = smaLast(p, 50); name = "SMA20/50"; }
+    double fast = useTrend ? smaAt(p, i, 50) : -1, slow = useTrend ? smaAt(p, i, 200) : -1;
+    bool longTrend = true;
+    if (useTrend && slow < 0) { fast = smaAt(p, i, 20); slow = smaAt(p, i, 50); longTrend = false; }
     if (fast > 0 && slow > 0) {
-        if (p.back() > fast && fast > slow) { s++; reason += "uptrend (" + name + "); "; }
-        else if (p.back() < fast && fast < slow) { s--; reason += "downtrend (" + name + "); "; }
-        else reason += "trend mixed; ";
+        if (p[i] > fast && fast > slow) { s++; note(longTrend ? "uptrend (SMA50/200); " : "uptrend (SMA20/50); "); }
+        else if (p[i] < fast && fast < slow) { s--; note(longTrend ? "downtrend (SMA50/200); " : "downtrend (SMA20/50); "); }
+        else note("trend mixed; ");
     }
     return s;
+}
+
+inline int scoreAt(const Series& p, int i, double rsiVal, const Macd& m, std::string& reason) {
+    return scoreAt(p, i, rsiVal, m, &reason);
+}
+
+// Same, for the latest price
+inline int score(const Series& p, double rsiVal, const Macd& m, std::string& reason) {
+    return scoreAt(p, (int)p.size() - 1, rsiVal, m, &reason);
 }
 
 inline std::string label(int s) { return s >= 2 ? "BUY" : (s <= -2 ? "SELL" : "HOLD"); }

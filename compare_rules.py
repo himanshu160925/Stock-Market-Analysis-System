@@ -16,7 +16,7 @@ import pandas as pd
 APP_DIR = Path(__file__).resolve().parent
 EXE = next((p for p in (APP_DIR / "forecast.exe", APP_DIR / "forecast") if p.exists()), None)
 if EXE is None:
-    sys.exit("Build the engine first:  g++ -O2 -std=c++17 main.cpp -o forecast")
+    sys.exit("Build the engine first:  g++ -O2 -std=c++17 -pthread main.cpp -o forecast")
 min_turnover = float(sys.argv[1]) if len(sys.argv) > 1 else 5.0
 
 
