@@ -1,0 +1,136 @@
+--- main_before_loading.cpp
++++ main.cpp
+@@ -1,4 +1,4 @@
+-void runFolder(const string& dir, int horizon, int threads) {
++void runFolder(const string& dir, int horizon, int threads, bool sequential) {
+     vector<fs::path> files;
+     for (auto& e : fs::directory_iterator(dir))
+         if (e.path().extension() == ".csv") files.push_back(e.path());
+@@ -11,24 +11,62 @@
+     vector<Slot> slots(files.size());
+     atomic<size_t> next{0};
+     atomic<int> finished{0}, closeFallbacks{0};
+-    atomic<long long> loadUs{0}, analyseUs{0};  // CPU time spent loading vs analysing, summed over threads
++    atomic<long long> loadUs{0}, readUs{0}, validationUs{0}, analyseUs{0};
+     mutex io;
+     auto t0 = chrono::steady_clock::now();
++    auto loadTimed = [&](size_t k) {
++        PriceLoadTiming timing;
++        auto begin = chrono::steady_clock::now();
++        auto record = [&]() {
++            loadUs += chrono::duration_cast<chrono::microseconds>(chrono::steady_clock::now() - begin).count();
++            readUs += timing.readUs;
++            validationUs += timing.validationUs;
++        };
++        try {
++            PriceData px = loadPrices(files[k].string(), &timing);
++            record();
++            return px;
++        } catch (...) {
++            record();
++            throw;
++        }
++    };
++    vector<PriceData> loaded;
++    size_t loadedBytes = 0;
++    if (sequential) {
++        loaded.resize(files.size());
++        for (size_t k = 0; k < files.size(); ++k) {
++            try {
++                loaded[k] = loadTimed(k);
++                if (loaded[k].openFromClose) ++closeFallbacks;
++                loadedBytes += (loaded[k].close.capacity() + loaded[k].open.capacity()) * sizeof(double);
++            } catch (const exception& e) {
++                slots[k].err = e.what();
++            }
++        }
++    }
++    auto analysisStart = chrono::steady_clock::now();
++    double loadingWall = chrono::duration<double>(analysisStart - t0).count();
+     auto worker = [&]() {
+         for (;;) {
+             size_t k = next++;
+             if (k >= files.size()) return;
+-            try {
+-                auto a0 = chrono::steady_clock::now();
+-                PriceData px = loadPrices(files[k].string());
+-                if (px.openFromClose) ++closeFallbacks;
+-                auto a1 = chrono::steady_clock::now();
+-                slots[k].r = analyze(files[k].stem().string(), px.close, px.open, horizon, false);
+-                auto a2 = chrono::steady_clock::now();
+-                loadUs += chrono::duration_cast<chrono::microseconds>(a1 - a0).count();
+-                analyseUs += chrono::duration_cast<chrono::microseconds>(a2 - a1).count();
+-            } catch (const exception& e) {
+-                slots[k].err = e.what();
++            if (slots[k].err.empty()) {
++                try {
++                    PriceData px;
++                    if (sequential) {
++                        // Each index is owned by exactly one worker.
++                        px = std::move(loaded[k]);
++                    } else {
++                        px = loadTimed(k);
++                        if (px.openFromClose) ++closeFallbacks;
++                    }
++                    auto begin = chrono::steady_clock::now();
++                    slots[k].r = analyze(files[k].stem().string(), px.close, px.open, horizon, false);
++                    analyseUs += chrono::duration_cast<chrono::microseconds>(chrono::steady_clock::now() - begin).count();
++                } catch (const exception& e) {
++                    slots[k].err = e.what();
++                }
+             }
+             int f = ++finished;
+             if (f % 250 == 0) {
+@@ -38,10 +76,21 @@
+         }
+     };
+     vector<thread> pool;
+-    for (int t = 1; t < threads; t++) pool.emplace_back(worker);
++    pool.reserve(threads - 1);
++    try {
++        for (int t = 1; t < threads; t++) pool.emplace_back(worker);
++    } catch (const system_error& e) {
++        threads = (int)pool.size() + 1;
++        cerr << "Warning: using " << threads << " threads after thread startup failed: " << e.what() << "\n";
++    } catch (...) {
++        for (auto& t : pool) t.join();
++        throw;
++    }
+     worker();
+     for (auto& t : pool) t.join();
+-    double secs = chrono::duration<double>(chrono::steady_clock::now() - t0).count();
++    auto analysisEnd = chrono::steady_clock::now();
++    double secs = chrono::duration<double>(analysisEnd - t0).count();
++    double analysisWall = chrono::duration<double>(analysisEnd - analysisStart).count();
+     if (closeFallbacks > 0)
+         cerr << "Warning: " << closeFallbacks << " files have no Open column; using Close for fills.\n";
+ 
+@@ -92,10 +141,20 @@
+         dmRaw += r.dmP < 0.05;  dmFdr += r.dmQ < 0.05;
+         dirRaw += r.dirP < 0.05; dirFdr += r.dirQ < 0.05;
+     }
++    out.close();
++    if (!out) throw runtime_error("Cannot write summary.csv");
+     int m = (int)valid.size();
++    if (sequential)
++        cout << fixed << setprecision(2) << "Phase times: loading files " << readUs / 1e6
++             << " s, validation (including CSV parsing) " << validationUs / 1e6
++             << " s, analysis " << analysisWall << " s\n";
++    if (sequential)
++        cout << fixed << setprecision(2) << "Loading phase: " << loadingWall
++             << " s, parallel analysis phase: " << analysisWall
++             << " s, loaded price capacity: " << loadedBytes / (1024.0 * 1024.0) << " MiB\n";
+     cout << fixed << setprecision(2) << "\nAnalysed " << done << " stocks (" << skipped << " skipped) in "
+          << secs << " s using " << threads << " thread(s)\n"
+-         << "  (CPU time summed over threads: loading files " << loadUs / 1e6 << " s, analysis "
++         << "  (per-file elapsed times summed: loading files " << loadUs / 1e6 << " s, analysis "
+          << analyseUs / 1e6 << " s)\n"
+          << "  Current signals: " << buy << " BUY, " << sell << " SELL, " << done - buy - sell << " HOLD\n"
+          << "  Strategy beat buy & hold on " << beatBH << " stocks\n"
+@@ -106,5 +165,5 @@
+          << "  Direction significantly better than the best constant guess (p<0.05): " << dirRaw
+          << " stocks (at most about " << (int)(0.05 * m + 0.5) << " by luck); surviving the correction: " << dirFdr << "\n"
+          << "Saved summary.csv (open it in Excel and sort/filter)\n"
+-         << "Educational project, not financial advice.\n";
++         << "Educational project, not financial advice.\n" << flush;
+ }

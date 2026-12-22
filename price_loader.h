@@ -2,6 +2,7 @@
 // Read the project's simple, unquoted CSV format. Reject a malformed file as
 // a unit so missing rows cannot silently change the trading-day sequence.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cctype>
 #include <cstdlib>
@@ -134,7 +135,15 @@ inline PriceData parsePrices(const std::string& buf, const std::string& path) {
     return out;
 }
 
-inline PriceData loadPrices(const std::string& path) {
+struct PriceLoadTiming {
+    long long readUs = 0;
+    long long validationUs = 0;
+};
+
+// Validation time includes parsing the CSV rows.
+inline PriceData loadPrices(const std::string& path, PriceLoadTiming* timing = nullptr) {
+    using Clock = std::chrono::steady_clock;
+    auto begin = Clock::now();
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("Cannot open " + path);
     f.seekg(0, std::ios::end);
@@ -143,5 +152,14 @@ inline PriceData loadPrices(const std::string& path) {
     f.seekg(0);
     std::string buf(static_cast<size_t>(length), '\0');
     if (length && !f.read(&buf[0], length)) throw std::runtime_error("Cannot read " + path);
-    return parsePrices(buf, path);
+    auto parsed = Clock::now();
+    if (timing) timing->readUs = std::chrono::duration_cast<std::chrono::microseconds>(parsed - begin).count();
+    try {
+        PriceData result = parsePrices(buf, path);
+        if (timing) timing->validationUs = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - parsed).count();
+        return result;
+    } catch (...) {
+        if (timing) timing->validationUs = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - parsed).count();
+        throw;
+    }
 }
