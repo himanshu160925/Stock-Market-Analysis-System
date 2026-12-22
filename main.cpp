@@ -22,6 +22,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -113,17 +114,23 @@ Model arModel(int p, int window) {
         if (n < p + 40 || p > 30) return h.back();
         // only the last (window + p) returns are ever used, so only those are computed
         int m = n - 1, start = max(p, m - window), d = p + 1, first = max(0, start - p);
-        static thread_local Series r;  // reused buffer: no heap allocation per call
-        r.assign(m, 0.0);
-        for (int i = first + 1; i < n; i++) r[i - 1] = h[i - 1] != 0 ? h[i] / h[i - 1] - 1 : 0;
+        // r[j] holds the return with index first + j. A plain stack array (no heap, no per-thread storage) is
+        // enough because only the last window + p returns are used. Per-thread objects with destructors
+        // are fragile with MinGW's threading runtime, so they are avoided here.
+        int count = m - first;
+        double stackBuf[512];
+        vector<double> heapBuf;
+        double* r = stackBuf;
+        if (count > 512) { heapBuf.assign(count, 0.0); r = heapBuf.data(); }
+        for (int i = first + 1; i < n; i++) r[(i - 1) - first] = h[i - 1] != 0 ? h[i] / h[i - 1] - 1 : 0;
         double A[32][33] = {};  // normal equations, fixed size (p <= 30)
         double x[32];
         for (int t = start; t < m; t++) {
             x[0] = 1.0;
-            for (int k = 1; k <= p; k++) x[k] = r[t - k];
+            for (int k = 1; k <= p; k++) x[k] = r[t - k - first];
             for (int a = 0; a < d; a++) {
                 for (int b = 0; b < d; b++) A[a][b] += x[a] * x[b];
-                A[a][d] += x[a] * r[t];
+                A[a][d] += x[a] * r[t - first];
             }
         }
         for (int a = 1; a < d; a++) A[a][a] += 0.002;  // ridge: shrink lag weights
@@ -144,7 +151,7 @@ Model arModel(int p, int window) {
             coef[i] = v / A[i][i];
         }
         double rhat = coef[0];
-        for (int k = 1; k <= p; k++) rhat += coef[k] * r[m - k];
+        for (int k = 1; k <= p; k++) rhat += coef[k] * r[m - k - first];
         rhat = max(-0.1, min(0.1, rhat));
         return h.back() * (1 + rhat);
     };
@@ -478,23 +485,38 @@ void runFolder(const string& dir, int horizon, int threads, bool sequential) {
     vector<Slot> slots(files.size());
     atomic<size_t> next{0};
     atomic<int> finished{0}, closeFallbacks{0};
-    atomic<long long> loadUs{0}, analyseUs{0};  // elapsed time summed over workers
+    atomic<long long> loadUs{0}, readUs{0}, validationUs{0}, analyseUs{0};
     mutex io;
     auto t0 = chrono::steady_clock::now();
+    auto loadTimed = [&](size_t k) {
+        PriceLoadTiming timing;
+        auto begin = chrono::steady_clock::now();
+        auto record = [&]() {
+            loadUs += chrono::duration_cast<chrono::microseconds>(chrono::steady_clock::now() - begin).count();
+            readUs += timing.readUs;
+            validationUs += timing.validationUs;
+        };
+        try {
+            PriceData px = loadPrices(files[k].string(), &timing);
+            record();
+            return px;
+        } catch (...) {
+            record();
+            throw;
+        }
+    };
     vector<PriceData> loaded;
     size_t loadedBytes = 0;
     if (sequential) {
         loaded.resize(files.size());
         for (size_t k = 0; k < files.size(); ++k) {
-            auto begin = chrono::steady_clock::now();
             try {
-                loaded[k] = loadPrices(files[k].string());
+                loaded[k] = loadTimed(k);
                 if (loaded[k].openFromClose) ++closeFallbacks;
                 loadedBytes += (loaded[k].close.capacity() + loaded[k].open.capacity()) * sizeof(double);
             } catch (const exception& e) {
                 slots[k].err = e.what();
             }
-            loadUs += chrono::duration_cast<chrono::microseconds>(chrono::steady_clock::now() - begin).count();
         }
     }
     auto analysisStart = chrono::steady_clock::now();
@@ -510,10 +532,8 @@ void runFolder(const string& dir, int horizon, int threads, bool sequential) {
                         // Each index is owned by exactly one worker.
                         px = std::move(loaded[k]);
                     } else {
-                        auto begin = chrono::steady_clock::now();
-                        px = loadPrices(files[k].string());
+                        px = loadTimed(k);
                         if (px.openFromClose) ++closeFallbacks;
-                        loadUs += chrono::duration_cast<chrono::microseconds>(chrono::steady_clock::now() - begin).count();
                     }
                     auto begin = chrono::steady_clock::now();
                     slots[k].r = analyze(files[k].stem().string(), px.close, px.open, horizon, false);
@@ -530,7 +550,16 @@ void runFolder(const string& dir, int horizon, int threads, bool sequential) {
         }
     };
     vector<thread> pool;
-    for (int t = 1; t < threads; t++) pool.emplace_back(worker);
+    pool.reserve(threads - 1);
+    try {
+        for (int t = 1; t < threads; t++) pool.emplace_back(worker);
+    } catch (const system_error& e) {
+        threads = (int)pool.size() + 1;
+        cerr << "Warning: using " << threads << " threads after thread startup failed: " << e.what() << "\n";
+    } catch (...) {
+        for (auto& t : pool) t.join();
+        throw;
+    }
     worker();
     for (auto& t : pool) t.join();
     auto analysisEnd = chrono::steady_clock::now();
@@ -586,14 +615,20 @@ void runFolder(const string& dir, int horizon, int threads, bool sequential) {
         dmRaw += r.dmP < 0.05;  dmFdr += r.dmQ < 0.05;
         dirRaw += r.dirP < 0.05; dirFdr += r.dirQ < 0.05;
     }
+    out.close();
+    if (!out) throw runtime_error("Cannot write summary.csv");
     int m = (int)valid.size();
+    if (sequential)
+        cout << fixed << setprecision(2) << "Phase times: loading files " << readUs / 1e6
+             << " s, validation (including CSV parsing) " << validationUs / 1e6
+             << " s, analysis " << analysisWall << " s\n";
     if (sequential)
         cout << fixed << setprecision(2) << "Loading phase: " << loadingWall
              << " s, parallel analysis phase: " << analysisWall
              << " s, loaded price capacity: " << loadedBytes / (1024.0 * 1024.0) << " MiB\n";
     cout << fixed << setprecision(2) << "\nAnalysed " << done << " stocks (" << skipped << " skipped) in "
          << secs << " s using " << threads << " thread(s)\n"
-         << "  (per-file elapsed times summed: loading " << loadUs / 1e6 << " s, analysis "
+         << "  (per-file elapsed times summed: loading files " << loadUs / 1e6 << " s, analysis "
          << analyseUs / 1e6 << " s)\n"
          << "  Current signals: " << buy << " BUY, " << sell << " SELL, " << done - buy - sell << " HOLD\n"
          << "  Strategy beat buy & hold on " << beatBH << " stocks\n"
@@ -604,7 +639,7 @@ void runFolder(const string& dir, int horizon, int threads, bool sequential) {
          << "  Direction significantly better than the best constant guess (p<0.05): " << dirRaw
          << " stocks (at most about " << (int)(0.05 * m + 0.5) << " by luck); surviving the correction: " << dirFdr << "\n"
          << "Saved summary.csv (open it in Excel and sort/filter)\n"
-         << "Educational project, not financial advice.\n";
+         << "Educational project, not financial advice.\n" << flush;
 }
 
 int main(int argc, char** argv) {
