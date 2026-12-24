@@ -226,6 +226,69 @@ FastWalk holtWalk(double a, double b, double phi) {  // phi = 1 is plain Holt
     };
 }
 
+// AR(p) in one pass. arModel() re-adds the last `window` rows for every prediction. Here the sums
+// (X'X and X'y) are kept between days: add the newest row, remove the one that left the window.
+// Cost per day falls from O(window * p^2) to O(p^2), plus the O(p^3) solve.
+FastWalk arWalk(int p, int window) {
+    return [p, window](const Series& h, int begin) {
+        Series out;
+        out.reserve(h.size() - begin);
+        int N = h.size(), d = p + 1;
+        if (p > 30) {
+            for (int n = begin; n < N; n++) out.push_back(h[n - 1]);
+            return out;
+        }
+        Series r(N - 1);  // every daily return, computed once
+        for (int i = 1; i < N; i++) r[i - 1] = h[i - 1] != 0 ? h[i] / h[i - 1] - 1 : 0;
+
+        double S[32][33] = {};  // running normal equations
+        auto addRow = [&](int t, double sign) {
+            double x[32];
+            x[0] = 1.0;
+            for (int k = 1; k <= p; k++) x[k] = r[t - k];
+            for (int a = 0; a < d; a++) {
+                for (int b = 0; b < d; b++) S[a][b] += sign * x[a] * x[b];
+                S[a][d] += sign * x[a] * r[t];
+            }
+        };
+        int lo = max(p, begin - 1 - window), hi = lo;  // S holds rows [lo, hi)
+
+        for (int n = begin; n < N; n++) {  // predict day n from days before n
+            int m = n - 1;
+            if (n < p + 40) { out.push_back(h[n - 1]); continue; }
+            while (hi < m) addRow(hi++, 1.0);
+            while (lo < max(p, m - window)) addRow(lo++, -1.0);
+
+            double A[32][33];
+            memcpy(A, S, sizeof(S));
+            for (int a = 1; a < d; a++) A[a][a] += 0.002;
+            bool singular = false;
+            for (int c = 0; c < d; c++) {
+                int piv = c;
+                for (int i = c + 1; i < d; i++) if (fabs(A[i][c]) > fabs(A[piv][c])) piv = i;
+                if (fabs(A[piv][c]) < 1e-12) { singular = true; break; }
+                swap(A[c], A[piv]);
+                for (int i = c + 1; i < d; i++) {
+                    double f = A[i][c] / A[c][c];
+                    for (int j = c; j <= d; j++) A[i][j] -= f * A[c][j];
+                }
+            }
+            if (singular) { out.push_back(h[n - 1]); continue; }
+            double coef[32];
+            for (int i = d - 1; i >= 0; i--) {
+                double v = A[i][d];
+                for (int j = i + 1; j < d; j++) v -= A[i][j] * coef[j];
+                coef[i] = v / A[i][i];
+            }
+            double rhat = coef[0];
+            for (int k = 1; k <= p; k++) rhat += coef[k] * r[m - k];
+            rhat = max(-0.1, min(0.1, rhat));
+            out.push_back(h[n - 1] * (1 + rhat));
+        }
+        return out;
+    };
+}
+
 struct NamedModel {
     string first;
     Model second;
@@ -236,7 +299,7 @@ using stats::bhQ;
 using stats::normalSf;
 
 // Settings that can be changed with --fee= and --slip= (read-only while the stocks are analysed)
-struct Config { double fee = 0.001, slip = 0.0; };
+struct Config { double fee = 0.001, slip = 0.0; bool skipJumps = false; };
 Config cfg;
 
 // ---------- Direction accuracy ----------
@@ -267,6 +330,8 @@ struct Report {
     int days = 0, trades = 0, dirN = 0, score = 0, oosDays = 0, oosBlocks = 0;
     double lastPrice = 0, bestRmse = NAN, naiveRmse = NAN, nextDay = 0, rsi = -1;
     double stratRet = 0, bhRet = 0, activeSkill = NAN, dirAcc = NAN, dirZ = NAN, dirP = NAN;
+    double sharpe = 0, bhSharpe = 0, maxMovePct = 0;
+    int jumpDays = 0;
     double upPct = NAN, dailyVol = 0, dmZ = NAN, dmZPlain = NAN, dmP = NAN, dirQ = NAN, dmQ = NAN;
     bool ok = false, oosOk = false;
 };
@@ -292,7 +357,7 @@ Report analyze(const string& name, const Series& prices, const Series& opens, in
         {"SMA(20)", smaModel(20)},       {"EMA(0.3)", emaModel(0.3), emaWalk(0.3)},
         {"LinReg(20)", linRegModel(20)}, {"Holt", holtModel(0.5, 0.3), holtWalk(0.5, 0.3, 1.0)},
         {"HoltDamped", holtDampedModel(0.5, 0.3, 0.9), holtWalk(0.5, 0.3, 0.9)},
-        {"Drift(60)", driftModel(60)},   {"AR(5)", arModel(5, 250)}};
+        {"Drift(60)", driftModel(60)},   {"AR(5)", arModel(5, 250), arWalk(5, 250)}};
     int M = models.size();
 
     int K = min(MAX_BLOCKS, (n - WARMUP - VAL_DAYS) / BLOCK_DAYS);
@@ -445,6 +510,7 @@ Report analyze(const string& name, const Series& prices, const Series& opens, in
     int btStart = (int)(n * 0.8);  // the signal strategy has no fitted parts, so it keeps the simple last-20% window
     bt::Result b = bt::run(prices, opens, btStart, 10000.0, cfg.fee, cfg.slip, verbose ? "backtest.csv" : "");
     r.stratRet = b.returnPct; r.bhRet = b.buyHoldPct; r.trades = b.trades;
+    r.sharpe = b.sharpe; r.bhSharpe = b.buyHoldSharpe;
     r.ok = true;
 
     if (verbose) {
@@ -535,8 +601,12 @@ void runFolder(const string& dir, int horizon, int threads, bool sequential) {
                         px = loadTimed(k);
                         if (px.openFromClose) ++closeFallbacks;
                     }
+                    if (cfg.skipJumps && px.jumpDays > 0)
+                        throw runtime_error("excluded by --skip-jumps (daily move above 40%)");
                     auto begin = chrono::steady_clock::now();
                     slots[k].r = analyze(files[k].stem().string(), px.close, px.open, horizon, false);
+                    slots[k].r.jumpDays = px.jumpDays;        // data-quality figures come from the loader
+                    slots[k].r.maxMovePct = px.maxMovePct;
                     analyseUs += chrono::duration_cast<chrono::microseconds>(chrono::steady_clock::now() - begin).count();
                 } catch (const exception& e) {
                     slots[k].err = e.what();
@@ -589,8 +659,10 @@ void runFolder(const string& dir, int horizon, int threads, bool sequential) {
            "next_day_forecast,rsi,signal,strategy_return_pct,buyhold_return_pct,trades,"
            "forecast_model,skill_vs_naive_pct,direction_acc_pct,direction_n,direction_z,"
            "always_up_pct,expected_change_pct,signal_score,daily_vol_pct,"
-           "oos_days,oos_blocks,dm_z,dm_p,dm_q,dir_p,dir_q,dm_z_plain\n";
-    int done = 0, skipped = 0, buy = 0, sell = 0, beatBH = 0, noOos = 0;
+           "oos_days,oos_blocks,dm_z,dm_p,dm_q,dir_p,dir_q,dm_z_plain,sharpe,buyhold_sharpe,jump_days,max_move_pct\n";
+    int done = 0, skipped = 0, buy = 0, sell = 0, beatBH = 0, noOos = 0, jumpStocks = 0;
+    double sharpeSum = 0, bhSharpeSum = 0;
+    ofstream dq("data_quality.csv");
     int skillPos = 0, dmRaw = 0, dmFdr = 0, dirRaw = 0, dirFdr = 0;
     for (size_t k = 0; k < files.size(); k++) {
         const Report& r = slots[k].r;
@@ -608,7 +680,14 @@ void runFolder(const string& dir, int horizon, int threads, bool sequential) {
             << r.bhRet << "," << r.trades << "," << r.activeModel << "," << r.activeSkill
             << "," << r.dirAcc << "," << r.dirN << "," << r.dirZ << "," << r.upPct << ","
             << chg << "," << r.score << "," << r.dailyVol << "," << r.oosDays << "," << r.oosBlocks
-            << "," << r.dmZ << "," << r.dmP << "," << r.dmQ << "," << r.dirP << "," << r.dirQ << "," << r.dmZPlain << "\n";
+            << "," << r.dmZ << "," << r.dmP << "," << r.dmQ << "," << r.dirP << "," << r.dirQ << "," << r.dmZPlain
+            << "," << r.sharpe << "," << r.bhSharpe << "," << r.jumpDays << "," << r.maxMovePct << "\n";
+        if (r.jumpDays > 0) {
+            if (jumpStocks == 0) { dq << "stock,jump_days,max_move_pct\n"; }
+            dq << r.name << "," << r.jumpDays << "," << r.maxMovePct << "\n";
+            ++jumpStocks;
+        }
+        sharpeSum += r.sharpe; bhSharpeSum += r.bhSharpe;
         done++; buy += r.signal == "BUY"; sell += r.signal == "SELL"; beatBH += r.stratRet > r.bhRet;
         if (!r.oosOk) { noOos++; continue; }
         skillPos += r.activeSkill > 0;
@@ -616,6 +695,7 @@ void runFolder(const string& dir, int horizon, int threads, bool sequential) {
         dirRaw += r.dirP < 0.05; dirFdr += r.dirQ < 0.05;
     }
     out.close();
+    dq.close();
     if (!out) throw runtime_error("Cannot write summary.csv");
     int m = (int)valid.size();
     if (sequential)
@@ -632,6 +712,10 @@ void runFolder(const string& dir, int horizon, int threads, bool sequential) {
          << analyseUs / 1e6 << " s)\n"
          << "  Current signals: " << buy << " BUY, " << sell << " SELL, " << done - buy - sell << " HOLD\n"
          << "  Strategy beat buy & hold on " << beatBH << " stocks\n"
+         << "  Average Sharpe ratio: strategy " << (done ? sharpeSum / done : 0) << ", buy & hold "
+         << (done ? bhSharpeSum / done : 0) << "\n"
+         << "  Data quality: " << jumpStocks << " stocks have a daily move above " << 100 * HUGE_MOVE
+         << "%" << (jumpStocks ? " (listed in data_quality.csv; usually an unadjusted split or bad data)" : "") << "\n"
          << "Out-of-sample tests on " << m << " stocks (" << noOos << " had too little history):\n"
          << "  Selected model had lower error than naive (positive skill): " << skillPos << " stocks\n"
          << "  Forecast significantly better than naive (p<0.05): " << dmRaw << " stocks (at most about "
@@ -660,6 +744,7 @@ int main(int argc, char** argv) {
         else if (a == "--load=concurrent") sequential = false;
         else if (a.rfind("--threads=", 0) == 0) threads = max(1, atoi(a.c_str() + 10));
         else if (a.rfind("--fee=", 0) == 0) cfg.fee = atof(a.c_str() + 6) / 100.0;    // percent per trade
+        else if (a == "--skip-jumps") cfg.skipJumps = true;  // leave out stocks with a daily move above 40%
         else if (a.rfind("--slip=", 0) == 0) cfg.slip = atof(a.c_str() + 7) / 100.0;  // percent, against you
         else if (isdigit((unsigned char)a[0])) horizon = max(1, atoi(a.c_str()));
     }
@@ -672,6 +757,10 @@ int main(int argc, char** argv) {
                 cerr << "Warning: no Open column; using Close for fills.\n";
             Report r = analyze(fs::path(path).stem().string(), px.close, px.open, horizon, true);
             if (!r.ok) throw runtime_error("Need at least 60 rows of price data");
+            if (px.jumpDays > 0)
+                cout << "Data quality warning: " << px.jumpDays << " day(s) with a close-to-close move above "
+                     << 100 * HUGE_MOVE << "% (largest " << px.maxMovePct
+                     << "%). This is usually an unadjusted split or bad data.\n";
             cout << "Educational project, not financial advice.\n";
         }
     } catch (const exception& e) {

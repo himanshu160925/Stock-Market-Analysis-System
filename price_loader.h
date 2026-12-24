@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cctype>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -15,7 +16,14 @@
 struct PriceData {
     std::vector<double> close, open;
     bool openFromClose = false;
+    int jumpDays = 0;          // days whose close moved by more than HUGE_MOVE from the previous close
+    double maxMovePct = 0;     // largest absolute one-day close-to-close move, in percent
 };
+
+// A one-day close-to-close move bigger than this is almost certainly a data problem (for example an
+// unadjusted split or bonus issue), because NSE price bands are much narrower. Such days are counted and
+// reported; the file is NOT rejected, so you decide what to do with the affected stocks.
+inline constexpr double HUGE_MOVE = 0.40;
 
 namespace price_csv {
 struct Field { const char* begin; const char* end; };
@@ -43,9 +51,10 @@ inline bool equals(Field f, const char* text) {
 
 inline bool positivePrice(Field f, double& value) {
     if (f.begin == f.end) return false;
-    char* parsed;
-    value = std::strtod(f.begin, &parsed);
-    return parsed == f.end && std::isfinite(value) && value > 0;
+    // from_chars does not use the locale and is usually much faster than strtod.
+    const char* first = *f.begin == '+' ? f.begin + 1 : f.begin;  // strtod allowed a leading +
+    auto res = std::from_chars(first, f.end, value);
+    return res.ec == std::errc() && res.ptr == f.end && std::isfinite(value) && value > 0;
 }
 
 inline bool isoDate(Field f) {
@@ -124,6 +133,11 @@ inline PriceData parsePrices(const std::string& buf, const std::string& path) {
                 if (previousDate && std::memcmp(dateField.begin, previousDate, 10) <= 0)
                     fail("duplicate or unordered Date");
                 previousDate = dateField.begin;
+            }
+            if (!out.close.empty()) {
+                double move = std::fabs(c / out.close.back() - 1.0);
+                out.maxMovePct = std::max(out.maxMovePct, 100.0 * move);
+                if (move > HUGE_MOVE) ++out.jumpDays;
             }
             out.close.push_back(c);
             out.open.push_back(openCol < 0 ? c : o);
