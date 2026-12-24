@@ -5,6 +5,7 @@
 // filled at the NEXT trading day's open (i + 1), because a signal that needs the close cannot
 // be traded at that same close. Costs: a fee on every trade plus slippage against you.
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -19,9 +20,26 @@ struct Result {
     double startCash = 0, finalValue = 0;
     double returnPct = 0, buyHoldPct = 0;
     double maxDrawdownPct = 0;
+    double sharpe = 0, buyHoldSharpe = 0;  // annualised, risk-free rate taken as 0
     double feeRate = 0, slipRate = 0;
     int trades = 0, wins = 0;
 };
+
+// Annualised Sharpe ratio of a daily equity curve: average daily return divided by the sample standard
+// deviation of daily returns, times sqrt(252). The first return is measured from startValue. Returns 0 for a
+// flat curve (no variation, so the ratio is undefined). The risk-free rate is taken as 0.
+inline double sharpeFromEquity(const std::vector<double>& equity, double startValue) {
+    size_t n = equity.size();
+    if (n < 3) return 0;
+    std::vector<double> r(n);
+    double prev = startValue, mean = 0;
+    for (size_t i = 0; i < n; i++) { r[i] = equity[i] / prev - 1.0; prev = equity[i]; mean += r[i]; }
+    mean /= (double)n;
+    double ss = 0;
+    for (double v : r) ss += (v - mean) * (v - mean);
+    double sd = std::sqrt(ss / (double)(n - 1));
+    return sd > 1e-12 ? mean / sd * std::sqrt(252.0) : 0.0;
+}
 
 // prices = daily closes, opens = daily opens (same length). The window starts at index `start`.
 inline Result run(const std::vector<double>& prices, const std::vector<double>& opens, int start,
@@ -39,6 +57,7 @@ inline Result run(const std::vector<double>& prices, const std::vector<double>& 
 
     double cash = startCash, shares = 0, entryValue = 0;
     double peak = startCash, maxDD = 0;
+    std::vector<double> eqCurve, bhCurve;  // daily portfolio values, for the Sharpe ratios
     std::ofstream out;
     if (!csvPath.empty()) {
         out.open(csvPath);
@@ -65,6 +84,8 @@ inline Result run(const std::vector<double>& prices, const std::vector<double>& 
         double equity = cash + shares * prices[i];
         peak = std::max(peak, equity);
         maxDD = std::max(maxDD, (peak - equity) / peak);
+        eqCurve.push_back(equity);
+        bhCurve.push_back(bhShares * prices[i]);
         if (out.is_open())
             out << i << "," << prices[i] << "," << equity << "," << bhShares * prices[i] << "\n";
         // 3) after today's close, decide tomorrow's order (nothing to do on the last day)
@@ -75,6 +96,8 @@ inline Result run(const std::vector<double>& prices, const std::vector<double>& 
     r.returnPct = 100.0 * (r.finalValue - startCash) / startCash;
     r.buyHoldPct = 100.0 * (bhShares * prices[n - 1] - startCash) / startCash;
     r.maxDrawdownPct = 100.0 * maxDD;
+    r.sharpe = sharpeFromEquity(eqCurve, startCash);
+    r.buyHoldSharpe = sharpeFromEquity(bhCurve, startCash);
     return r;
 }
 
@@ -87,6 +110,7 @@ inline void print(const Result& r) {
     std::cout << "  Completed trades     : " << r.trades;
     if (r.trades > 0) std::cout << "  (win rate " << 100.0 * r.wins / r.trades << "%)";
     std::cout << "\n  Max drawdown         : " << r.maxDrawdownPct << "%\n";
+    std::cout << "  Sharpe (annualised)  : strategy " << r.sharpe << ", buy & hold " << r.buyHoldSharpe << "\n";
     std::cout << (r.returnPct > r.buyHoldPct ? "  Strategy beat buy & hold in this period.\n"
                                              : "  Strategy did NOT beat buy & hold in this period.\n");
     std::cout << "  Saved backtest.csv (equity curves)\n";

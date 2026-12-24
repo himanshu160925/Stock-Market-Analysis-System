@@ -44,10 +44,13 @@ for fee, slip in scenarios:
     rows.append({"fee %": fee, "slippage %": slip, "stocks": len(s),
                  "avg strategy %": s.strategy_return_pct.mean(), "median strategy %": s.strategy_return_pct.median(),
                  "avg buy&hold %": s.buyhold_return_pct.mean(), "% beating buy&hold": 100 * (edge > 0).mean(),
-                 "avg trades": s.trades.mean()})
+                 "avg trades": s.trades.mean(),
+                 "avg Sharpe strategy": s.sharpe.mean() if "sharpe" in s else float("nan"),
+                 "avg Sharpe buy&hold": s.buyhold_sharpe.mean() if "buyhold_sharpe" in s else float("nan")})
 table = pd.DataFrame(rows).round(2)
 print(f"\nCost sensitivity, orders fill at the next day's open"
       + (f", stocks with turnover >= {min_turnover} crore" if keep is not None else "") + "\n")
 print(table.to_string(index=False))
 table.to_csv(APP_DIR / "cost_sensitivity.csv", index=False)
 print("\nSaved cost_sensitivity.csv. Buy and hold also pays the fee and slippage once, on entry.")
+print("Sharpe = average daily return / its standard deviation, times sqrt(252), risk-free rate 0.")
