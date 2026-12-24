@@ -31,3 +31,9 @@ test_indicators
 *.db
 *.sqlite
 *.sqlite3
+stdout.txt
+stderr.txt
+*.diff
+*_backup.py*
+/test_indicators.cpp
+/test_stats.cpp
