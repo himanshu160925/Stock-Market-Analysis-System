@@ -20,6 +20,22 @@ jobs:
             g++ -std=c++17 "$f" -o t.exe
             ./t.exe
           done
+      - name: Make sample data
+        shell: python
+        run: |
+          import datetime, os, random
+          random.seed(1)
+          os.makedirs("data", exist_ok=True)
+          for s in range(20):
+              day, price = datetime.date(2023, 1, 1), 100.0
+              with open(f"data/SAMPLE{s:02}.csv", "w") as f:
+                  f.write("Date,Open,High,Low,Close,Volume\n")
+                  for _ in range(750):
+                      opening = price
+                      price *= 1 + random.gauss(0, 0.018)
+                      high, low = max(opening, price), min(opening, price)
+                      f.write(f"{day},{opening:.2f},{high:.2f},{low:.2f},{price:.2f},1000\n")
+                      day += datetime.timedelta(days=1)
       - name: Python tests
         run: |
           pip install -r requirements.txt -r requirements-dev.txt
