@@ -1,8 +1,14 @@
 # Stock Analyzer: NSE trend analysis, forecasting and backtesting
 
-A full-stack analysis tool for Indian stocks. A **C++ engine** compares forecasting models, generates technical signals and backtests a strategy for every listed NSE stock. A **Python pipeline** keeps the price data up to date, and a **Streamlit dashboard** presents the results with interactive charts and news sentiment.
+A full-stack analysis tool for Indian stocks. A **C++ engine** compares forecasting models, generates technical signals and backtests a strategy across NSE stocks. A **Python pipeline** keeps the price data up to date, and a **Streamlit dashboard** presents the results with interactive charts and news sentiment.
 
 > Educational project. Nothing here is financial advice. Prices come from Yahoo Finance (unofficial data).
+
+## Highlights
+
+- Analyses **2,386 stocks in about 1.3 s** on 12 threads.
+- Cut CSV parsing and validation time from **5.42 s to 0.57 s** by replacing `strtod` with `std::from_chars`, with identical output.
+- Tests forecasts out of sample with a false-discovery correction. **No stock survived it**, and the project says so.
 
 <!-- Add screenshots here: dashboard stock page, screener page -->
 <!-- ![Stock page](docs/stock-page.png) -->
@@ -11,9 +17,9 @@ A full-stack analysis tool for Indian stocks. A **C++ engine** compares forecast
 ## What it does
 
 - **Data pipeline** (`update_market_data.py`): downloads about 2,400 NSE stocks in batches, then updates only the new days. Writes are safe (temp file, then replace), runs can be resumed, and failures are logged. Optional BSE-only stocks are supported and de-duplicated by ISIN.
-- **C++ engine** (`main.cpp`, `indicators.h`, `backtest.h`):
+- **C++ engine** (`main.cpp`, `indicators.h`, `backtest.h`, `stats.h`, `price_loader.h`):
   - 9 forecasting models: Naive, SMA(5), SMA(20), EMA, linear regression, Holt, damped Holt, drift and an AR(5) model on returns.
-  - Honest, out-of-sample evaluation (see "Method" below): walk-forward predictions, a model chosen on earlier days and judged on later ones, **skill versus the naive "tomorrow = today" baseline**, significance tests, and a false-discovery correction across all stocks.
+  - Out-of-sample evaluation (see "Method"): walk-forward predictions, a model chosen on earlier days and judged on later ones, skill versus the naive "tomorrow = today" baseline, significance tests, and a false-discovery correction across all stocks.
   - Technical signal score from -4 to +4 (RSI, MACD, trend), and a long-only backtest with a 0.1% fee per trade, compared with buy and hold.
 - **Dashboard** (`combined_app.py`): per-stock page (candlesticks, volume, RSI, MACD, forecast with a range, backtest, model-reliability charts, news sentiment) and a market screener with filters for signal, outlook and liquidity.
 
@@ -28,6 +34,8 @@ Yahoo Finance --> update_market_data.py --> data/*.csv --> forecast (C++) --> su
 ```
 
 ## Quick start (Windows)
+
+Needs Python and a g++ with C++17 and floating-point `std::from_chars` (GCC 11 or newer).
 
 ```powershell
 python -m venv .venv
@@ -54,54 +62,78 @@ Options: `update_market_data.py --limit 100` (test on 100 stocks), `--full` (re-
 ```powershell
 g++ -std=c++17 tests/test_indicators.cpp -o test_indicators; .\test_indicators
 g++ -std=c++17 tests/test_stats.cpp -o test_stats; .\test_stats
+g++ -std=c++17 tests/test_price_loader.cpp -o test_price_loader; .\test_price_loader
+g++ -std=c++17 tests/test_sharpe_and_jumps.cpp -o test_sharpe; .\test_sharpe
+g++ -std=c++17 tests/test_backtest_timing.cpp -o test_timing; .\test_timing
 .venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 .venv\Scripts\python.exe -m pytest tests -q
 ```
 
 `compare_rules.py` compares the classic RSI+MACD rule with the trend-filtered rule across all stocks. `cost_sensitivity.py` reruns the backtest at several fee and slippage levels. `simulate_test_size.py` and `simulate_power.py` check the statistical tests themselves (false-alarm rate and detection power).
 
-## Method (why the results can be trusted)
+## Method
 
 1. **Walk-forward predictions.** For every day, each model only sees earlier prices (no look-ahead bias).
-2. **Rolling model selection.** The most recent 320 days are split into 4 blocks of 80 days. Before each block, the best non-naive model is chosen on the 100 days *before* it, then judged only on the block. The model is never scored on the data it was picked on. (An earlier version of this project did exactly that, which inflated the results; it was fixed.)
-3. **One test per stock.** The selected model's squared error is compared with the naive baseline (a Diebold-Mariano style test with a Newey-West standard error, because squared errors cluster in time; `simulate_test_size.py` measures how much that matters), and its up/down calls are tested against the best constant guess (always up or always down).
-4. **False-discovery correction.** With thousands of stocks, some pass by chance. The Benjamini-Hochberg procedure turns the p-values into q-values; a stock only counts if q < 0.05. The C++ implementation is checked against `statsmodels`.
-5. **Power check.** `simulate_power.py` plants known patterns in simulated stocks and counts how many the test finds. See the next section.
-6. **Realistic order timing.** The strategy's signal is computed after a day's close, and the order fills at the *next* day's open, with a fee (default 0.1%) and optional slippage (`--fee=`, `--slip=`). Buy and hold enters at the same open and pays the same entry cost. `cost_sensitivity.py` reruns everything at several cost levels.
+2. **Rolling model selection.** The most recent days (up to 320) are split into blocks of 80 days. Before each block, the best non-naive model is chosen on the 100 days *before* it, then judged only on the block. The model is never scored on the data it was picked on. (An earlier version did exactly that, which inflated the results; it was fixed.)
+3. **One test per stock.** The selected model's squared error is compared with the naive baseline (a Diebold-Mariano style test with a Newey-West standard error, because squared errors cluster in time), and its up/down calls are tested against the best constant guess (always up or always down).
+4. **False-discovery correction.** With thousands of stocks, some pass by chance. The Benjamini-Hochberg procedure turns p-values into q-values; a stock only counts if q < 0.05. The C++ implementation is checked against `statsmodels`.
+5. **Power check.** `simulate_power.py` plants known patterns in simulated stocks and counts how many the test finds.
+6. **Realistic order timing.** The signal is computed after a day's close, and the order fills at the *next* day's open, with a fee (default 0.1%) and optional slippage (`--fee=`, `--slip=`). Buy and hold enters at the same open and pays the same entry cost.
 7. **Indicator edge cases.** A completely flat price series gives RSI = 50 (neutral), not 100.
+
+## Findings
+
+From a full run in December 2026 (no liquidity filter):
+
+| Measure | Result |
+|---|---|
+| Stocks analysed | 2,386 (61 files skipped) |
+| Stocks with enough history for the out-of-sample test | 2,022 |
+| Selected model had lower error than naive | 144 |
+| Forecast significantly better than naive (p < 0.05) | 5, and 0 after correction |
+| Direction significantly better than a constant guess (p < 0.05) | 22, and 0 after correction |
+| Strategy beat buy and hold on return | 1,125 (47%) |
+| Average Sharpe ratio, strategy vs buy and hold | -0.58 vs -0.25 |
+
+At a 5% threshold, up to about 101 stocks could pass by luck alone. The tests found no reliable forecasting edge, and on average the strategy had a worse risk-adjusted result than buy and hold. 54 stocks had a daily move above 40%, which usually means an unadjusted split or bad data.
 
 ## What a null result can and cannot tell you
 
-On simulated data with 450 pure-noise stocks, the test raised no false alarms for forecast accuracy and 3 for direction. Of 25 stocks with a strong planted pattern (day-to-day return autocorrelation of 0.30), it found 8 (forecast) and 14 (direction) before correction and none after correction; it found essentially none of the 25 with a weak pattern (0.15). With only about 320 out-of-sample days per stock, the test can miss real but small effects. So "no stock survives" means "no large effect", not "no effect".
+On simulated data with 450 pure-noise stocks, the test raised no false alarms for forecast accuracy and 3 for direction. Of 25 stocks with a strong planted pattern (day-to-day return autocorrelation of 0.30), it found 8 (forecast) and 14 (direction) before correction and none after correction; it found essentially none of the 25 with a weak pattern (0.15). With only about 320 out-of-sample days per stock, the test can miss real effects. So "no stock survives" does not mean "no effect".
 
 ## Performance
 
-Profiling the first version showed that it recomputed every indicator and model from scratch for each test day, so the work grew with the square of the history length. The fixes: compute RSI, MACD, EMA and Holt in a single pass, stop allocating inside the AR model's inner loop, and read each CSV in one pass, and analyse stocks in parallel (`--threads=N`, default all cores). The batch run prints how much CPU time went into loading files versus analysis.
+### CSV parsing: `strtod` to `std::from_chars`
 
-| Version | Time for 2,400 stocks x 740 days (one core) |
+Phase timing showed that checking and parsing the CSV files was most of the run time.
+
+| 2,447 files, Windows, MinGW g++ 16.2, 12 threads | Before | After |
+|---|---|---|
+| Parsing and validation | 5.42 s | 0.57 s |
+| Full run | 6.18 s | 1.32 s |
+
+"After" is the middle value of 3 runs; "before" is a single run. `summary.csv` was identical.
+
+Loading files concurrently was tried too and was slower on this machine (23.7 s against 6.18 s, before the parser change), so sequential loading is the default.
+
+### AR(5): running sums
+
+The AR model used to re-add its 250-day window for every prediction. It now keeps running sums, adding the newest day and removing the oldest. On synthetic data (600 stocks x 1,250 days, one core) analysis fell from 1.72 s to 0.14 s. On the real data with 12 threads the difference was small (0.20 s to 0.18 s).
+
+### Earlier optimisations
+
+| Version (synthetic data, 2,400 stocks x 740 days, one core) | Time |
 |---|---|
 | First version | 9.5 s |
 | One-pass indicators and models | 3.9 s |
 | Plus allocation-free AR model | 2.4 s |
-| Plus single-read CSV parser and no string building in the backtest | 2.0 s (4.8x faster) |
-
-Every step was checked to give a byte-identical `summary.csv`, and a thread-sanitizer run found no data races. The table was measured on synthetic data on a single-core machine; `.\forecast data 5` prints the time for your own run, so add your multi-core number here.
-
-## Findings
-
-<!-- Fill these in from your own run (screener page, "Market screener"). -->
-- Stocks analysed: _N_ (after the liquidity filter)
-- Models that beat the naive baseline: _N_ stocks
-- Direction calls better than chance: _N_ stocks, versus about _N_ expected by luck alone (2.5% of stocks)
-- Strategy beat buy and hold on: _N_ stocks (_N_%)
-
-In short: short-term stock prices are mostly noise, so simple models rarely beat "tomorrow = today". The dashboard says so openly instead of presenting a forecast as a prediction.
+| Plus single-read CSV parser and no string building in the backtest | 2.0 s |
 
 ## Limitations
 
 - Yahoo Finance data is unofficial and can be delayed or wrong. Real-time or exchange-grade data needs a paid provider.
 - Prices are adjusted for dividends and splits at download time. Appending new days to old history can leave small inconsistencies, hence the monthly `--full` refresh.
-- The stock list is today's list, so stocks that were delisted earlier are missing (survivorship bias).
-- Backtest orders fill at the next day's open with a fee and optional slippage, but taxes and market impact are ignored, and it is only run on the most recent 20% of each stock's history. Even the corrected significance test is not perfect when errors are very persistent (see `simulate_test_size.py`). Results on thinly traded stocks are not realistic, which is why the screener hides them by default.
+- The stock list is today's list, so stocks delisted earlier are missing (survivorship bias).
+- The backtest ignores taxes and market impact, and only covers the most recent 20% of each stock's history. Results on thinly traded stocks are not realistic, which is why the screener hides them by default.
+- The significance test is not perfect when errors are very persistent (see `simulate_test_size.py`).
 - News sentiment uses a general-purpose lexicon (VADER) on headlines. It is context, not a validated predictor, and news history cannot be backtested.
-- With thousands of stocks and several models, some will look good by chance alone. The dashboard shows how many hits to expect from luck.
