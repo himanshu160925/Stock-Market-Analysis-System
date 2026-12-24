@@ -18,6 +18,15 @@ from news_sentiment import calculate_sentiment_summary, fetch_news
 from dashboard_stats import bh_q, outlook, with_q_values
 
 APP_DIR = Path(__file__).resolve().parent
+
+
+def nse_holidays():
+    """Dates from nse_holidays.txt (one YYYY-MM-DD per line, # starts a comment)."""
+    path = APP_DIR / "nse_holidays.txt"
+    if not path.exists():
+        return []
+    lines = (line.split("#")[0].strip() for line in path.read_text(encoding="utf-8").splitlines())
+    return [d for d in lines if d]
 DATA_DIR = APP_DIR / "data"
 EXE = next((p for p in (APP_DIR / "forecast.exe", APP_DIR / "forecast") if p.exists()), None)
 UP, DOWN, ACCENT, AMBER, VIOLET = "#22c55e", "#ef4444", "#38bdf8", "#f59e0b", "#a78bfa"
@@ -361,7 +370,8 @@ def stock_page(stock, horizon):
         with st.container(border=True):
             st.markdown("#### Forecast")
             test_x = [x.iloc[i] for i in test["index"]]
-            fc_x = list(pd.bdate_range(x.iloc[-1] + pd.Timedelta(days=1), periods=len(fc))) if has_dates else list(fc["index"])
+            fc_x = list(pd.bdate_range(x.iloc[-1] + pd.Timedelta(days=1), periods=len(fc),
+                                       freq="C", holidays=nse_holidays())) if has_dates else list(fc["index"])
             sd = float(np.sqrt(((test["actual"] - test["predicted"]) ** 2).mean())) if len(test) else float(close.iloc[-1] * vol / 100)
             f = go.Figure()
             f.add_trace(go.Scatter(x=x[max(0, len(df) - 250):], y=close[max(0, len(df) - 250):], name="Actual price",
@@ -412,6 +422,9 @@ def stock_page(stock, horizon):
                 fd = px.bar(dd, x="Model", y="Accuracy %", title="Up/down accuracy on test days (50% = coin flip)")
                 fd.add_hline(y=50, line_dash="dot", annotation_text="coin flip")
                 fd.add_hline(y=upbase, line_dash="dash", line_color=AMBER, annotation_text="always-up baseline")
+                if upbase > 0:  # 0 means the engine printed no baseline
+                    fd.add_hline(y=100 - upbase, line_dash="dash", line_color="tomato",
+                                 annotation_text="always-down baseline", annotation_position="top left")
                 fd.update_yaxes(range=[30, 70])
                 st.plotly_chart(style(fd, 320), width="stretch")
                 st.dataframe(dd, width="stretch", hide_index=True)
