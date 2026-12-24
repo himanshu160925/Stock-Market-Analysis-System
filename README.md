@@ -6,7 +6,7 @@ A full-stack analysis tool for Indian stocks. A **C++ engine** compares forecast
 
 ## Highlights
 
-- Analyses **2,386 stocks in about 1.3 s** on 12 threads.
+- Analyses **2,387 stocks in about 1.3 s** on 12 threads.
 - Cut CSV parsing and validation time from **5.42 s to 0.57 s** by replacing `strtod` with `std::from_chars`, with identical output.
 - Tests forecasts out of sample with a false-discovery correction. **No stock survived it**, and the project says so.
 
@@ -83,19 +83,21 @@ g++ -std=c++17 tests/test_backtest_timing.cpp -o test_timing; .\test_timing
 
 ## Findings
 
-From a full run in December 2026 (no liquidity filter):
+From a run on 24 December 2026, after re-downloading all price history (no liquidity filter):
 
-| Measure | Result |
-|---|---|
-| Stocks analysed | 2,386 (61 files skipped) |
-| Stocks with enough history for the out-of-sample test | 2,022 |
-| Selected model had lower error than naive | 144 |
-| Forecast significantly better than naive (p < 0.05) | 5, and 0 after correction |
-| Direction significantly better than a constant guess (p < 0.05) | 22, and 0 after correction |
-| Strategy beat buy and hold on return | 1,125 (47%) |
-| Average Sharpe ratio, strategy vs buy and hold | -0.58 vs -0.25 |
+| Measure | All stocks | Without flagged stocks |
+|---|---|---|
+| Stocks analysed | 2,387 (60 files skipped) | 2,334 (60 files skipped) |
+| Stocks with enough history for the out-of-sample test | 2,024 | 1,983 |
+| Selected model had lower error than naive | 143 | 136 |
+| Forecast significantly better than naive (p < 0.05) | 5, and 0 after correction | 5, and 0 after correction |
+| Direction significantly better than a constant guess (p < 0.05) | 19, and 0 after correction | 18, and 0 after correction |
+| Strategy beat buy and hold on return | 1,187 (50%) | 1,157 (50%) |
+| Average Sharpe ratio, strategy vs buy and hold | -0.61 vs -0.34 | -0.61 vs -0.33 |
 
-At a 5% threshold, up to about 101 stocks could pass by luck alone. The tests found no reliable forecasting edge, and on average the strategy had a worse risk-adjusted result than buy and hold. 54 stocks had a daily move above 40%, which usually means an unadjusted split or bad data.
+At a 5% threshold, about 100 stocks could pass by luck alone. The tests found no reliable forecasting edge, and on average the strategy had a worse risk-adjusted result than buy and hold.
+
+**Data quality check.** Some stocks have daily moves above 40%, which can be unadjusted splits, bad data or real moves. The second column leaves out the 53 stocks listed by `list_jumps.py`. The conclusion does not change.
 
 ## What a null result can and cannot tell you
 
